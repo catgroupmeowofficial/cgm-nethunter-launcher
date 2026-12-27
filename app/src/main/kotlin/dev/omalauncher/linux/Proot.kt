@@ -11,6 +11,8 @@ import dev.omalauncher.storage.PhoneStorage
 import dev.omalauncher.upgrade.Managed
 import dev.omalauncher.upgrade.Policy
 import java.io.File
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 class Proot(
@@ -52,6 +54,8 @@ class Proot(
     }
 
     @Volatile var stopped = false
+
+    private val chrootSeq = AtomicLong(0)
 
     private val fastLaneSource = File(nativeDir, "libfastpath.so")
     private val fastLane = File(rootfs, FAST_LANE.removePrefix("/"))
@@ -139,6 +143,84 @@ class Proot(
         // bwrap is never empty.
         File(rootfs, "usr/bin/bwrap").takeIf { it.isFile && it.length() == 0L }?.delete()
         File(filesDir, "bwrap-shim").delete()
+        if (ExternalChroot.ON) prepareChroot()
+    }
+
+    private fun prepareChroot() {
+        val root = ExternalChroot.ROOT.trimEnd('/')
+        val lines = mutableListOf<String>()
+        lines += "ROOT=${shellQuote(root)}"
+        lines += "[ -d \"\$ROOT\" ] || { echo \"ExternalChroot root missing: \$ROOT\" >&2; exit 1; }"
+        lines += "is_mounted() { grep -qF \" \$1 \" /proc/mounts; }"
+        lines += "bind_mount() { mkdir -p \"\$2\"; is_mounted \"\$2\" || mount --bind \"\$1\" \"\$2\"; }"
+        lines += "umount -l \"\$ROOT/tmp\" 2>/dev/null || true"
+        lines += "umount -l \"\$ROOT/dev/shm\" 2>/dev/null || true"
+        lines += "umount -l \"\$ROOT/run/user/0\" 2>/dev/null || true"
+        lines += "mkdir -p \"\$ROOT/tmp\" \"\$ROOT/run/user/0\" \"\$ROOT/dev\" \"\$ROOT/proc\" \"\$ROOT/sys\""
+        lines += "bind_mount /dev \"\$ROOT/dev\""
+        lines += "mkdir -p \"\$ROOT/dev/pts\" \"\$ROOT/dev/shm\""
+        lines += "is_mounted \"\$ROOT/dev/pts\" || mount -t devpts devpts \"\$ROOT/dev/pts\" 2>/dev/null || mount --bind /dev/pts \"\$ROOT/dev/pts\" 2>/dev/null || true"
+        lines += "bind_mount /proc \"\$ROOT/proc\""
+        lines += "bind_mount /sys \"\$ROOT/sys\""
+        lines += "bind_mount ${shellQuote(tmpDir.path)} \"\$ROOT/tmp\""
+        lines += "bind_mount ${shellQuote(tmpDir.path)} \"\$ROOT/dev/shm\""
+        lines += "bind_mount ${shellQuote(runtimeDir.path)} \"\$ROOT/run/user/0\""
+        for ((guest, host) in dataBinds) {
+            val dst = (root + guest).trimEnd('/')
+            lines += "bind_mount ${shellQuote(host.path)} ${shellQuote(dst)}"
+        }
+        for ((guest, host) in storageBinds) {
+            val dst = (root + guest).trimEnd('/')
+            lines += "if [ -d ${shellQuote(host.path)} ]; then bind_mount ${shellQuote(host.path)} ${shellQuote(dst)}; fi"
+        }
+        lines += "chmod 777 \"\$ROOT/run/user/0\" 2>/dev/null || true"
+        lines += "chmod 1777 \"\$ROOT/tmp\" 2>/dev/null || true"
+        runSu(lines.joinToString("\n"), timeoutSeconds = 15, label = "prepare")
+    }
+
+    private fun unmountChroot() {
+        val root = ExternalChroot.ROOT.trimEnd('/')
+        val targets = mutableListOf<String>()
+        for ((guest, _) in (dataBinds + storageBinds).asReversed()) {
+            targets += (root + guest).trimEnd('/')
+        }
+        targets += "$root/run/user/0"
+        targets += "$root/tmp"
+        targets += "$root/dev/shm"
+        targets += "$root/dev/pts"
+        targets += "$root/dev"
+        targets += "$root/sys"
+        targets += "$root/proc"
+        val script = targets.joinToString("\n") { "umount -l ${shellQuote(it)} 2>/dev/null || true" }
+        runSu(script, timeoutSeconds = 10, label = "unmount")
+    }
+
+    private fun runSu(
+        script: String,
+        timeoutSeconds: Long,
+        label: String,
+    ) {
+        val process =
+            try {
+                ProcessBuilder(listOf("su", "-mm", "-c", script)).redirectErrorStream(true).start()
+            } catch (e: Exception) {
+                Log.e("proot", "su $label failed to start", e)
+                return
+            }
+        val output = StringBuilder()
+        val reader =
+            thread(name = "su-$label", isDaemon = true) {
+                runCatching { process.inputStream.bufferedReader().forEachLine { output.appendLine(it) } }
+            }
+        val finished = runCatching { process.waitFor(timeoutSeconds, TimeUnit.SECONDS) }.getOrDefault(false)
+        if (!finished) {
+            process.destroyForcibly()
+            Log.e("proot", "su $label timed out after ${timeoutSeconds}s")
+            return
+        }
+        reader.join(1_000)
+        val code = process.exitValue()
+        if (code != 0) Log.e("proot", "su $label exited $code: ${output.toString().trim()}")
     }
 
     private fun releasePacman() {
@@ -149,7 +231,7 @@ class Proot(
     fun stop() {
         stopped = true
         killAll()
-        releasePacman()
+        if (ExternalChroot.ON) unmountChroot() else releasePacman()
     }
 
     private val discardedTmp = File(filesDir, "tmp-discarded")
@@ -171,10 +253,61 @@ class Proot(
         listOf(Managed.asset(context, "bwrap-shim.sh", File(rootfs, "usr/local/bin/bwrap"), Policy.Owned, executable = true)) +
             if (fastLaneSource.isFile) listOf(Managed(fastLane, Policy.Owned) { fastLaneSource.readBytes() }) else emptyList()
 
+    private fun guestEnv(): List<String> =
+        listOf(
+            "HOME=$GUEST_HOME",
+            "USER=root",
+            "LANG=C.UTF-8",
+            "TZ=${java.util.TimeZone.getDefault().id}",
+            "TERM=xterm-256color",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/root/.local/bin:/root/.local/share/mise/shims",
+            // mise's default npm installer hardlinks packages out of its store in ~/.cache/mise; under proot
+            // (--link2symlink) those become symlinks into the store, and `mise cache clear` after installs and
+            // updates then breaks them (Grok: "no platform binary installed"). npm copies the files.
+            "MISE_NPM_PACKAGE_MANAGER=npm",
+            "DISABLE_AUTOUPDATER=1",
+            "OPENCODE_DISABLE_AUTOUPDATE=1",
+            "GROK_DISABLE_AUTOUPDATER=1",
+            "BROWSER=xdg-open",
+            "EDITOR=$EDIT_COMMAND",
+            "VISUAL=$EDIT_COMMAND",
+            "XDG_RUNTIME_DIR=$GUEST_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS=${SessionBus.ADDRESS}",
+            "WAYLAND_DISPLAY=${waylandSocket.name}",
+            "XDG_SESSION_TYPE=wayland",
+            "GDK_BACKEND=wayland",
+            "QT_QPA_PLATFORM=wayland",
+            "MOZ_ENABLE_WAYLAND=1",
+            "SDL_VIDEODRIVER=wayland",
+        )
+
+    private fun chrootCommand(script: String): List<String> {
+        tmpDir.mkdirs()
+        val name = ".cgm-${System.nanoTime()}-${chrootSeq.incrementAndGet()}.sh"
+        val hostScript = File(tmpDir, name)
+        val guestScript = "/tmp/$name"
+        val body =
+            buildString {
+                appendLine("#!/bin/sh")
+                for (entry in guestEnv() + graphicsEnv + "OMA_CHROOT=1") {
+                    val key = entry.substringBefore('=')
+                    val value = entry.substringAfter('=', "")
+                    append("export ").append(key).append('=').appendLine(shellQuote(value))
+                }
+                appendLine("cd ${shellQuote(GUEST_HOME)} 2>/dev/null || cd /")
+                appendLine(script)
+            }
+        hostScript.writeText(body)
+        hostScript.setReadable(true, false)
+        hostScript.setExecutable(true, false)
+        return listOf("su", "-mm", "-c", "exec chroot ${shellQuote(ExternalChroot.ROOT)} /bin/sh ${shellQuote(guestScript)}")
+    }
+
     private fun command(
         script: String,
         keepChildren: Boolean,
     ): List<String> {
+        if (ExternalChroot.ON) return chrootCommand(script)
         return listOf(File(nativeDir, "libproot.so").path) +
             (if (keepChildren) emptyList() else listOf("--kill-on-exit")) +
             listOf("--link2symlink", "-0", "-r", rootfs.path) +
@@ -189,31 +322,7 @@ class Proot(
             listOf(
                 "-w", GUEST_HOME,
                 "/usr/bin/env", "-i",
-                "HOME=$GUEST_HOME",
-                "USER=root",
-                "LANG=C.UTF-8",
-                "TZ=${java.util.TimeZone.getDefault().id}",
-                "TERM=xterm-256color",
-                "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/root/.local/bin:/root/.local/share/mise/shims",
-                // mise's default npm installer hardlinks packages out of its store in ~/.cache/mise; under proot
-                // (--link2symlink) those become symlinks into the store, and `mise cache clear` after installs and
-                // updates then breaks them (Grok: "no platform binary installed"). npm copies the files.
-                "MISE_NPM_PACKAGE_MANAGER=npm",
-                "DISABLE_AUTOUPDATER=1",
-                "OPENCODE_DISABLE_AUTOUPDATE=1",
-                "GROK_DISABLE_AUTOUPDATER=1",
-                "BROWSER=xdg-open",
-                "EDITOR=$EDIT_COMMAND",
-                "VISUAL=$EDIT_COMMAND",
-                "XDG_RUNTIME_DIR=$GUEST_RUNTIME_DIR",
-                "DBUS_SESSION_BUS_ADDRESS=${SessionBus.ADDRESS}",
-                "WAYLAND_DISPLAY=${waylandSocket.name}",
-                "XDG_SESSION_TYPE=wayland",
-                "GDK_BACKEND=wayland",
-                "QT_QPA_PLATFORM=wayland",
-                "MOZ_ENABLE_WAYLAND=1",
-                "SDL_VIDEODRIVER=wayland",
-            ) + graphicsEnv +
+            ) + guestEnv() + graphicsEnv +
             // Only once the library is there: the dynamic linker complains on every start about one it can't find.
             (if (cpuPinning && fastLane.isFile) listOf("LD_PRELOAD=$FAST_LANE") else emptyList()) +
             listOf("/bin/sh", "-c", script)
@@ -227,6 +336,19 @@ class Proot(
      * processes are the only ones whose /proc entries we can read.
      */
     fun killAll() {
+        if (ExternalChroot.ON) {
+            runSu(
+                "for d in /proc/[0-9]*; do " +
+                    "p=\"\${d#/proc/}\"; " +
+                    "if tr '\\0' '\\n' < \"\$d/environ\" 2>/dev/null | grep -qx 'OMA_CHROOT=1'; then " +
+                    "kill -9 \"\$p\" 2>/dev/null || true; " +
+                    "fi; " +
+                    "done",
+                timeoutSeconds = 10,
+                label = "killAll",
+            )
+            return
+        }
         val proot = File(nativeDir, "libproot.so").path
         val loader = File(nativeDir, "libproot-loader.so").path
         for (dir in File("/proc").listFiles().orEmpty()) {
@@ -250,6 +372,11 @@ class Proot(
         keepChildren: Boolean = false,
     ): ProcessBuilder {
         if (stopped) throw java.io.IOException("Linux is stopped")
+        if (ExternalChroot.ON) {
+            return ProcessBuilder(command(script, keepChildren)).apply {
+                redirectErrorStream(true)
+            }
+        }
         return ProcessBuilder(command(script, keepChildren)).apply {
             environment().apply {
                 clear()

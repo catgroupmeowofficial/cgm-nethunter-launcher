@@ -38,6 +38,7 @@ class LinuxAppCatalog(
         id: String,
         mono: Boolean,
     ): ImageBitmap? {
+        if (ExternalChroot.ON) return null
         pixelTiles[id]?.takeIf { LauncherStyle.pixelIcons }?.let { (icon, mask) -> return if (mono) mask else icon }
         return if (mono) masks[id] else icons[id]
     }
@@ -49,13 +50,29 @@ class LinuxAppCatalog(
 
     private val iconFiles = HashMap<String, File>()
 
-    var listed by mutableStateOf(false)
+    var listed by mutableStateOf(ExternalChroot.ON)
+
+    init {
+        if (ExternalChroot.ON) {
+            apps += externalApps()
+        }
+    }
 
     private val refreshing = Mutex()
 
     suspend fun refresh() = refreshing.withLock { rescan() }
 
     private suspend fun rescan() {
+        if (ExternalChroot.ON) {
+            val loaded = externalApps()
+            removals = emptyMap()
+            if (loaded != apps.toList()) {
+                apps.clear()
+                apps += loaded
+            }
+            listed = true
+            return
+        }
         val (loaded, removable) =
             withContext(Dispatchers.IO) {
                 val found = loadLinuxApps(proot.rootfs, proot.applications)
@@ -113,6 +130,16 @@ class LinuxAppCatalog(
 }
 
 private val PIXEL_TILES = listOf("files", "editor", "voice", "omaterminal").associate { bundledIcon(it) to "app-$it" }
+
+private fun externalApps(): List<LinuxApp> =
+    listOf(
+        LinuxApp(name = "Терминал", exec = "foot", terminal = false, id = "foot", wmClass = "foot"),
+        LinuxApp(name = "Firefox ESR", exec = "firefox-esr", terminal = false, id = "firefox-esr", wmClass = "firefox-esr"),
+        LinuxApp(name = "Chromium", exec = "chromium", terminal = false, id = "chromium", wmClass = "chromium"),
+        LinuxApp(name = "Thunar", exec = "thunar", terminal = false, id = "thunar", wmClass = "thunar"),
+        LinuxApp(name = "btop", exec = "btop", terminal = true, id = "btop", wmClass = "btop"),
+        LinuxApp(name = "nano", exec = "nano", terminal = true, id = "nano", wmClass = "nano"),
+    )
 
 private const val TILE_PLATE = 0xFF1A1B26.toInt()
 

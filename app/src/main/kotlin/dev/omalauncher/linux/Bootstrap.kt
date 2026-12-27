@@ -106,12 +106,12 @@ class Bootstrap(
     private val pacman: Pacman,
     private val provisioner: Provisioner,
 ) {
-    private val _state = MutableStateFlow<LinuxState>(LinuxState.Checking)
+    private val _state = MutableStateFlow<LinuxState>(if (ExternalChroot.ON) LinuxState.Installed else LinuxState.Checking)
     val state = _state.asStateFlow()
 
-    val isInstalled get() = _state.value == LinuxState.Installed
+    val isInstalled get() = ExternalChroot.ON || _state.value == LinuxState.Installed
 
-    val wanted get() = journal.setupComplete || choiceFile.exists()
+    val wanted get() = ExternalChroot.ON || journal.setupComplete || choiceFile.exists()
 
     private val _updates = MutableStateFlow<JobState>(JobState.Idle)
     val updates = _updates.asStateFlow()
@@ -179,6 +179,10 @@ class Bootstrap(
 
     suspend fun run() =
         withContext(Dispatchers.IO) {
+            if (ExternalChroot.ON) {
+                _state.value = LinuxState.Installed
+                return@withContext
+            }
             try {
                 when {
                     journal.setupComplete -> update()
@@ -201,6 +205,10 @@ class Bootstrap(
         }
 
     fun installedWhileStopped(): Boolean {
+        if (ExternalChroot.ON) {
+            _state.value = LinuxState.Installed
+            return true
+        }
         if (!journal.setupComplete) return false
         _state.value = LinuxState.Installed
         return true
@@ -210,7 +218,7 @@ class Bootstrap(
 
     @Volatile private var connection: HttpURLConnection? = null
 
-    val cancellable get() = !journal.setupComplete && !cancelled
+    val cancellable get() = !ExternalChroot.ON && !journal.setupComplete && !cancelled
 
     /**
      * Stops an install that hasn't completed: the download and the unpack stop at their next block. The caller kills
@@ -228,6 +236,10 @@ class Bootstrap(
     }
 
     suspend fun install(picked: List<Agent>) {
+        if (ExternalChroot.ON) {
+            _state.value = LinuxState.Installed
+            return
+        }
         choose(picked)
         run()
     }
@@ -238,6 +250,11 @@ class Bootstrap(
      */
     suspend fun remove() =
         withContext(Dispatchers.IO) {
+            if (ExternalChroot.ON) {
+                Log.w(TAG, "ExternalChroot.ON: refusing to remove ${ExternalChroot.ROOT}")
+                _state.value = LinuxState.Installed
+                return@withContext
+            }
             _state.value = LinuxState.Removing
             backlog = emptyList()
             pacman.lock.withLock {
@@ -291,6 +308,7 @@ class Bootstrap(
     private val backlogRunning = java.util.concurrent.atomic.AtomicBoolean(false)
 
     suspend fun runBacklog() {
+        if (ExternalChroot.ON) return
         if (!backlogRunning.compareAndSet(false, true)) return
         try {
             runSteps()
